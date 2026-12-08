@@ -9,6 +9,7 @@ from pathlib import Path
 CONFIRMED_HOTWORDS_HEADING = "## 已确认热词"
 MAX_HOTWORD_TOKENS = 200
 MAX_UNCOVERED_SPEECH_SECONDS = 10.0
+GAP_REPAIR_PADDING_SECONDS = 0.25
 
 
 def speech_coverage(segments, reference: list[dict]) -> dict:
@@ -45,6 +46,45 @@ def speech_coverage(segments, reference: list[dict]) -> dict:
         "covered_fraction": round(max(0, 1 - missing / total), 6),
         "large_gaps": [gap for gap in gaps if gap["speech_seconds"] >= MAX_UNCOVERED_SPEECH_SECONDS],
     }
+
+
+def transcribe_window(model, audio: Path, args, window: tuple[float, float]):
+    segments_iter, _ = model.transcribe(
+        str(audio),
+        language=args.language,
+        beam_size=args.beam_size,
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 500},
+        word_timestamps=True,
+        condition_on_previous_text=False,
+        no_speech_threshold=None,
+        log_prob_threshold=None,
+        clip_timestamps=f"{window[0]:.3f},{window[1]:.3f}",
+    )
+    return list(segments_iter)
+
+
+def repair_gaps(model, audio: Path, args, decoded, coverage: dict) -> list[dict]:
+    repaired = []
+    for gap in coverage["large_gaps"]:
+        window = (
+            max(0.0, gap["start"] - GAP_REPAIR_PADDING_SECONDS),
+            gap["end"] + GAP_REPAIR_PADDING_SECONDS,
+        )
+        added = [
+            segment for segment in transcribe_window(model, audio, args, window)
+            if segment.text.strip()
+            and segment.end > segment.start
+            and window[0] <= (segment.start + segment.end) / 2 <= window[1]
+        ]
+        if added:
+            decoded.extend(added)
+            repaired.append({
+                "window_seconds": [round(value, 3) for value in window],
+                "added_segments": len(added),
+            })
+    decoded.sort(key=lambda segment: (segment.start, segment.end))
+    return repaired
 
 
 def load_confirmed_terminology(path: Path) -> list[dict]:
@@ -234,6 +274,7 @@ def main() -> None:
     decode_hotwords, omitted_hotwords = build_decode_hotwords(terminology, model.hf_tokenizer, terminology_context)
     attempted_hotwords = decode_hotwords
     retry_reason = None
+    gap_repair = []
     for attempt in range(2):
         segments_iter, info = model.transcribe(
             str(audio),
@@ -255,16 +296,21 @@ def main() -> None:
             print("Whisper speech coverage failed with hotwords; retrying the same model without hints", flush=True)
             decode_hotwords = None
             continue
+        if usable:
+            gap_repair = repair_gaps(model, audio, args, decoded, coverage)
+            coverage = speech_coverage(decoded, speech_reference)
+            if not coverage["large_gaps"]:
+                break
         raise RuntimeError(f"Whisper produced incomplete speech coverage: {coverage}")
 
     segments = []
     terminology_corrections: dict[str, int] = {}
-    for segment in decoded:
+    for index, segment in enumerate(decoded):
         normalized_text, corrections = normalize_terminology(segment.text, terminology)
         for standard, count in corrections.items():
             terminology_corrections[standard] = terminology_corrections.get(standard, 0) + count
         item = {
-            "id": segment.id,
+            "id": index,
             "start": segment.start,
             "end": segment.end,
             "text": normalized_text,
@@ -306,6 +352,7 @@ def main() -> None:
         "terminology_corrections": terminology_corrections,
         "speech_reference": args.speech_reference_json,
         "speech_coverage": coverage,
+        "gap_repair": gap_repair,
         "elapsed_seconds": round(time.time() - started, 3),
     }
     payload = {"metadata": metadata, "segments": segments}

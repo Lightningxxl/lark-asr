@@ -61,6 +61,40 @@ class TranscribeFasterWhisperTest(unittest.TestCase):
             self.assertTrue(metadata["decode_hotwords_retry_reason"])
             self.assertEqual(metadata["speech_coverage"]["large_gaps"], [])
 
+    def test_persistent_gaps_are_repaired_in_bounded_windows(self):
+        module = load_script()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "terms.md").write_text("## 已确认热词\n| Alpha | Alias |\n")
+            (root / "context.txt").write_text("Alias")
+            (root / "reference.json").write_text(json.dumps({
+                "segments": [{"start_ms": 0, "end_ms": 30000, "text": "speech"}],
+            }))
+            def segment(start, end, text):
+                return SimpleNamespace(id=0, start=start, end=end, text=text, words=[],
+                                       avg_logprob=-0.1, compression_ratio=1, no_speech_prob=0)
+            model = MagicMock()
+            model.hf_tokenizer.encode.return_value = SimpleNamespace(ids=[1])
+            model.transcribe.side_effect = [
+                (iter([segment(0, 12, "Alias")]), SimpleNamespace(duration=30)),
+                (iter([segment(0, 12, "Alias")]), SimpleNamespace(duration=30)),
+                (iter([segment(12, 30, "补转")]), SimpleNamespace(duration=30)),
+            ]
+            whisper = SimpleNamespace(WhisperModel=MagicMock(return_value=model))
+            argv = ["transcribe", str(root / "audio.wav"), "--out-dir", str(root),
+                    "--terminology-file", str(root / "terms.md"),
+                    "--terminology-context", str(root / "context.txt"),
+                    "--speech-reference-json", str(root / "reference.json")]
+            with patch.dict(sys.modules, {"faster_whisper": whisper}), patch.object(sys, "argv", argv):
+                module.main()
+            repair = model.transcribe.call_args_list[-1].kwargs
+            self.assertTrue(repair["clip_timestamps"].startswith("12.2"))
+            self.assertIsNone(repair["no_speech_threshold"])
+            result = json.loads((root / "audio.large-v3.json").read_text())
+            self.assertEqual(result["metadata"]["speech_coverage"]["large_gaps"], [])
+            self.assertEqual(len(result["metadata"]["gap_repair"]), 1)
+            self.assertEqual([item["id"] for item in result["segments"]], [0, 1])
+
     def test_large_glossary_is_loaded_while_decoder_budget_is_separate(self):
         module = load_script()
         with tempfile.TemporaryDirectory() as tmp:
