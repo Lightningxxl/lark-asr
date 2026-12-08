@@ -25,11 +25,11 @@ class PunctuationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete batch"):
             module.restore_segments(model, [{"text": "甲"}, {"text": "乙"}], 260, 32)
 
-    def test_changed_words_fail(self):
+    def test_changed_words_keep_source_text(self):
         model = Mock()
         model.generate.return_value = [{"text": "同意签约。"}]
-        with self.assertRaisesRegex(ValueError, "changed transcript content"):
-            module.restore_segments(model, [{"text": "不同意签约"}], 260, 32)
+        result = module.restore_segments(model, [{"text": "不同意签约"}], 260, 32)
+        self.assertEqual(result[0]["text"], "不同意签约")
 
     def test_valid_punctuation_preserves_content(self):
         model = Mock()
@@ -37,8 +37,16 @@ class PunctuationTests(unittest.TestCase):
         result = module.restore_segments(model, [{"text": "我们使用 Alpha 项目"}], 260, 32)
         self.assertEqual(result[0]["text"], "我们使用 Alpha 项目。")
 
-    def test_model_spacing_does_not_break_english_terms_or_decimal_values(self):
+    def test_changed_numbers_keep_source_instead_of_model_value(self):
         self.assertEqual(
             module.punctuation_only("使用Agent，价格12.50美元", "使用A gent，。价格1250美元。"),
+            "使用Agent，价格12.50美元。",
+        )
+
+    def test_model_spacing_preserves_english_terms_and_decimal_values(self):
+        self.assertEqual(
+            module.normalize_text(module.punctuation_only(
+                "使用Agent 价格12.50美元", "使用Agent，价格12.50美元。"
+            )),
             "使用Agent，价格12.50美元。",
         )

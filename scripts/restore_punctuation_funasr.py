@@ -50,7 +50,11 @@ def text_content(text: str) -> str:
 def punctuation_only(source: str, target: str) -> str:
     """Use model punctuation while preserving source words and their spacing."""
     if text_content(source) != text_content(target):
-        raise ValueError("punctuation model changed transcript content")
+        print(
+            "warning: punctuation model changed transcript content; keeping source text",
+            flush=True,
+        )
+        return source
 
     def split(text):
         letters, gaps = [], [""]
