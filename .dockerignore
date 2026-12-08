@@ -1,5 +1,5 @@
 .git
-.env
+.env*
 .venv*
 __pycache__/
 *.py[cod]
@@ -7,8 +7,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-config/config.toml
-config.toml
+config/*.toml*
+config.toml*
 data/
 work/
 models/

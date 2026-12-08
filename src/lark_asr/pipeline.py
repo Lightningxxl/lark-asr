@@ -366,6 +366,18 @@ class Pipeline:
             transcript_path=transcript_path,
             config=self.config,
         )
+        prompt += (
+            "\n\n同源归档规则：先按来源音频路径、minute_token 和任务 ID 查找已有归档。"
+            "同一来源已有归档时，更新原文件中的完整转写正文、模型与来源校核信息；"
+            "根据新转写修订关联记录，保留无关人工修改，并避免重复新增同场过程或决策条目。"
+        )
+        archive_target = job.metadata.get("reprocess_archive")
+        if archive_target:
+            target = (self.config.paths.knowledgebase_dir / archive_target).resolve()
+            relative = target.relative_to(self.config.paths.knowledgebase_dir.resolve())
+            if "records/asr-recordings/" not in relative.as_posix() or not target.is_file():
+                raise ValueError("reprocess_archive must identify an existing ASR archive")
+            prompt += f"\n本次重处理的指定归档：{relative.as_posix()}。将本次转写更新到该文件。"
         if not self.config.pipeline.auto_kb_write:
             prompt += (
                 "\n\n当前配置 auto_kb_write=false。请只输出计划和建议修改，"

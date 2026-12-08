@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import itertools
 import json
 import math
 import re
@@ -27,8 +26,8 @@ def normalize(vector: np.ndarray) -> np.ndarray:
 def merge_speaker_segments(
     segments: list[dict[str, Any]],
     *,
-    max_gap_ms: int = 800,
-    max_chunk_ms: int = 20_000,
+    max_gap_ms: int = 400,
+    max_chunk_ms: int = 12_000,
 ) -> dict[str, list[dict[str, Any]]]:
     """Build single-speaker chunks from consecutive diarization segments."""
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -90,7 +89,7 @@ def sample_timeline_chunks(
     chunks: list[dict[str, Any]],
     *,
     minimum_ms: int = 4_000,
-    limit: int = 120,
+    limit: int = 0,
 ) -> list[dict[str, Any]]:
     """Keep useful chunks distributed over the full meeting timeline."""
     eligible = [
@@ -98,7 +97,7 @@ def sample_timeline_chunks(
         for chunk in chunks
         if int(chunk["end_ms"]) - int(chunk["start_ms"]) >= minimum_ms
     ]
-    if len(eligible) <= limit:
+    if limit <= 0 or len(eligible) <= limit:
         return eligible
     indexes = np.linspace(0, len(eligible) - 1, num=limit, dtype=int)
     return [eligible[int(index)] for index in indexes]
@@ -152,23 +151,11 @@ def globally_assign(
     if not labels or not names:
         return {}
 
-    selected: dict[int, int]
-    if len(labels) == len(names):
-        best_total = -math.inf
-        best_pairs: list[tuple[int, int]] = []
-        for name_indexes in itertools.permutations(range(len(names)), len(labels)):
-            pairs = list(zip(range(len(labels)), name_indexes))
-            total = sum(float(scores[label_index, name_index]) for label_index, name_index in pairs)
-            if total > best_total:
-                best_total = total
-                best_pairs = pairs
-        selected = {label_index: name_index for label_index, name_index in best_pairs}
-    else:
-        # Diarization can split one real person into multiple anonymous clusters.
-        selected = {
-            label_index: int(np.argmax(scores[label_index]))
-            for label_index in range(len(labels))
-        }
+    # Cluster count does not determine how many enrolled people attended.
+    selected = {
+        label_index: int(np.argmax(scores[label_index]))
+        for label_index in range(len(labels))
+    }
     output: dict[str, dict[str, Any]] = {}
     for label_index, label in enumerate(labels):
         ranked = np.argsort(scores[label_index])[::-1]
@@ -454,7 +441,10 @@ def decide_cluster_mode(
     )
     cluster_identity = cluster_assignment.get("identity", "UNKNOWN")
     conflicting = [name for name in material_identities if name != cluster_identity]
-    if cluster_identity != "UNKNOWN" and not conflicting:
+    if (
+        cluster_identity != "UNKNOWN" and not conflicting and evidence
+        and all(item["identity"] == cluster_identity for item in evidence)
+    ):
         mode = "stable"
         identity = cluster_identity
     elif len(material_identities) >= 2:
@@ -563,50 +553,45 @@ def identify(args: argparse.Namespace) -> None:
     print(serialized, end="")
 
 
-def nearest_evidence_identity(
+def overlapping_evidence_identity(
     segment: dict[str, Any],
     evidence: list[dict[str, Any]],
-    *,
-    max_nearest_ms: int,
 ) -> str | None:
     start_ms = int(segment["start_ms"])
     end_ms = int(segment["end_ms"])
-    best: tuple[int, int, str] | None = None
-    for item in evidence:
-        identity = item["identity"]
-        if identity == "UNKNOWN":
-            continue
-        item_start, item_end = (int(value) for value in item["range_ms"])
-        overlap = max(0, min(end_ms, item_end) - max(start_ms, item_start))
-        distance = 0 if overlap else min(abs(start_ms - item_end), abs(end_ms - item_start))
-        candidate = (overlap, -distance, identity)
-        if best is None or candidate > best:
-            best = candidate
-    if best is None or (best[0] == 0 and -best[1] > max_nearest_ms):
+    if end_ms <= start_ms:
         return None
-    return best[2]
+    identities: set[str] = set()
+    ranges: list[tuple[int, int]] = []
+    for item in evidence:
+        item_start, item_end = (int(value) for value in item["range_ms"])
+        left, right = max(start_ms, item_start), min(end_ms, item_end)
+        if right > left:
+            identities.add(item["identity"])
+            ranges.append((left, right))
+    if len(identities) != 1 or "UNKNOWN" in identities:
+        return None
+    covered = 0
+    previous_end = start_ms
+    for left, right in sorted(ranges):
+        covered += max(0, right - max(left, previous_end))
+        previous_end = max(previous_end, right)
+    if covered < 0.8 * (end_ms - start_ms):
+        return None
+    return next(iter(identities))
 
 
 def relabel_segments(
     segments: list[dict[str, Any]],
     report: dict[str, Any],
-    *,
-    max_nearest_ms: int = 30_000,
 ) -> list[dict[str, Any]]:
     output = []
     for original in segments:
         segment = dict(original)
         speaker = str(segment.get("speaker") or "UNKNOWN")
-        decision = report["decisions"].get(speaker, {"mode": "unidentified"})
-        identity: str | None = None
-        if decision["mode"] == "stable":
-            identity = decision["identity"]
-        elif decision["mode"] in {"mixed", "partial"}:
-            identity = nearest_evidence_identity(
-                segment,
-                report["chunk_evidence"].get(speaker, []),
-                max_nearest_ms=max_nearest_ms,
-            )
+        identity = overlapping_evidence_identity(
+            segment, report["chunk_evidence"].get(speaker, [])
+        )
         if identity:
             segment["speaker_diarization"] = speaker
             segment["speaker"] = identity
@@ -655,9 +640,7 @@ def write_transcript(prefix: Path, payload: dict[str, Any]) -> None:
 def relabel(args: argparse.Namespace) -> None:
     report = analyze_speakers(args)
     payload = json.loads(args.segments.read_text(encoding="utf-8"))
-    payload["segments"] = relabel_segments(
-        payload["segments"], report, max_nearest_ms=args.max_nearest_ms
-    )
+    payload["segments"] = relabel_segments(payload["segments"], report)
     metadata = dict(payload.get("metadata", {}))
     metadata["speaker_identity"] = {
         "profile": str(args.profile),
@@ -736,7 +719,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--model")
     common.add_argument("--minimum-ms", type=int, default=4_000)
     common.add_argument("--chunk-limit", type=int, default=12)
-    common.add_argument("--timeline-limit", type=int, default=120)
+    common.add_argument("--timeline-limit", type=int, default=0, help="0 analyzes all eligible chunks")
 
     enroll_parser = subparsers.add_parser("enroll", parents=[common])
     enroll_parser.set_defaults(model="cam++")
@@ -755,7 +738,6 @@ def build_parser() -> argparse.ArgumentParser:
     relabel_parser.add_argument("--profile", type=Path, required=True)
     relabel_parser.add_argument("--threshold", type=float)
     relabel_parser.add_argument("--margin", type=float)
-    relabel_parser.add_argument("--max-nearest-ms", type=int, default=30_000)
     relabel_parser.add_argument("--out-prefix", type=Path, required=True)
     relabel_parser.set_defaults(func=relabel)
 

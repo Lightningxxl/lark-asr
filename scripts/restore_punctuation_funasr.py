@@ -3,11 +3,9 @@ import argparse
 import json
 import re
 import time
+import unicodedata
 from pathlib import Path
 from typing import Iterable
-
-from funasr import AutoModel
-
 
 def stamp(ms: int | float) -> str:
     total_ms = int(round(float(ms)))
@@ -19,8 +17,11 @@ def stamp(ms: int | float) -> str:
 
 def normalize_text(text: str) -> str:
     text = re.sub(r"\s+", " ", text).strip()
+    if not re.search(r"[\u4e00-\u9fff]", text):
+        return text
     text = text.replace(",", "，").replace("?", "？").replace("!", "！")
     text = re.sub(r"\s*([，。！？；：])\s*", r"\1", text)
+    text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
     text = re.sub(r"([，。！？；：])\1+", r"\1", text)
     return text
 
@@ -42,12 +43,53 @@ def batched(items: list[str], size: int) -> Iterable[list[str]]:
         yield items[idx : idx + size]
 
 
-def restore_segments(model: AutoModel, segments: list[dict], max_chars: int, batch_size: int) -> list[dict]:
+def text_content(text: str) -> str:
+    return "".join(c for c in text if not c.isspace() and not unicodedata.category(c).startswith("P"))
+
+
+def punctuation_only(source: str, target: str) -> str:
+    """Use model punctuation while preserving source words and their spacing."""
+    if text_content(source) != text_content(target):
+        raise ValueError("punctuation model changed transcript content")
+
+    def split(text):
+        letters, gaps = [], [""]
+        for char in text:
+            if char.isspace() or unicodedata.category(char).startswith("P"):
+                gaps[-1] += char
+            else:
+                letters.append(char)
+                gaps.append("")
+        return letters, gaps
+
+    letters, original_gaps = split(source)
+    _, target_gaps = split(target)
+    result = []
+    for index, gap in enumerate(original_gaps):
+        inside_word = (
+            0 < index < len(letters) and not gap
+            and letters[index - 1].isascii() and letters[index - 1].isalnum()
+            and letters[index].isascii() and letters[index].isalnum()
+        )
+        if inside_word or any(unicodedata.category(c).startswith("P") for c in gap):
+            result.append(gap)
+        else:
+            punctuation = "".join(c for c in target_gaps[index] if not c.isspace())
+            result.append(punctuation + gap)
+        if index < len(letters):
+            result.append(letters[index])
+    return "".join(result)
+
+
+def restore_segments(model, segments: list[dict], max_chars: int, batch_size: int) -> list[dict]:
     chunk_texts: list[str] = []
     chunk_refs: list[int] = []
     restored_parts: list[list[str]] = [[] for _ in segments]
 
     for idx, seg in enumerate(segments):
+        if not re.search(r"[\u4e00-\u9fff]", seg.get("text", "")):
+            restored_parts[idx].append(seg.get("text", ""))
+            continue
         parts = list(chunks(seg.get("text", ""), max_chars))
         if not parts:
             restored_parts[idx].append(seg.get("text", ""))
@@ -59,14 +101,21 @@ def restore_segments(model: AutoModel, segments: list[dict], max_chars: int, bat
     done = 0
     for batch in batched(chunk_texts, batch_size):
         result = model.generate(input=batch, cache={})
-        for source, item in zip(batch, result or []):
+        if not isinstance(result, list) or len(result) != len(batch):
+            raise ValueError("punctuation model returned an incomplete batch")
+        for source, item in zip(batch, result):
+            target = str(item.get("text", ""))
+            target = punctuation_only(source, target)
             target_idx = chunk_refs[done]
-            restored_parts[target_idx].append(str(item.get("text", source)))
+            restored_parts[target_idx].append(target)
             done += 1
         print(f"punctuated {done}/{len(chunk_texts)} chunks", flush=True)
 
     for idx, seg in enumerate(segments):
-        seg["text"] = normalize_text("".join(restored_parts[idx]))
+        restored = normalize_text(" ".join(restored_parts[idx]))
+        if text_content(seg["text"]) != text_content(restored):
+            raise ValueError("punctuation restoration lost transcript content")
+        seg["text"] = restored
     return segments
 
 
@@ -113,12 +162,16 @@ def main() -> None:
     segments = [dict(seg) for seg in data["segments"]]
 
     started = time.time()
-    model = AutoModel(
-        model=args.model,
-        device=args.device,
-        disable_update=True,
-        disable_pbar=True,
-    )
+    model = None
+    if any(re.search(r"[\u4e00-\u9fff]", seg.get("text", "")) for seg in segments):
+        from funasr import AutoModel
+
+        model = AutoModel(
+            model=args.model,
+            device=args.device,
+            disable_update=True,
+            disable_pbar=True,
+        )
     segments = restore_segments(model, segments, args.max_chars, args.batch_size)
 
     metadata = dict(data.get("metadata", {}))

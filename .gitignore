@@ -1,6 +1,7 @@
 .DS_Store
-.env
-config.toml
+.env*
+!.env.example
+config.toml*
 .venv*/
 __pycache__/
 *.py[cod]
@@ -12,6 +13,6 @@ data/
 work/
 models/
 secrets/
-config/config.toml
+config/config.toml*
 dist/
 build/

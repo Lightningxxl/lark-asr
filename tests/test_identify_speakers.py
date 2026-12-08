@@ -101,7 +101,7 @@ class IdentifySpeakersTests(unittest.TestCase):
         self.assertEqual(selected[-1], chunks[-1])
         self.assertEqual(len(selected), 4)
 
-    def test_stable_cluster_is_relabelled_entirely(self):
+    def test_stable_cluster_does_not_name_an_uncovered_interval(self):
         assignment = {"identity": "Alice", "accepted": True}
         evidence = [
             {"range_ms": [0, 10_000], "identity": "Alice"},
@@ -125,8 +125,36 @@ class IdentifySpeakersTests(unittest.TestCase):
             report,
         )
 
-        self.assertEqual(result[0]["speaker"], "Alice")
-        self.assertEqual(result[0]["speaker_diarization"], "SPEAKER_00")
+        self.assertEqual(result[0]["speaker"], "SPEAKER_00")
+        self.assertNotIn("speaker_diarization", result[0])
+
+    def test_unknown_evidence_blocks_neighbor_name_and_stable_cluster_name(self):
+        evidence = [
+            {"range_ms": [0, 10_000], "identity": "Alice"},
+            {"range_ms": [10_000, 20_000], "identity": "UNKNOWN"},
+        ]
+        report = {
+            "decisions": {"SPEAKER_00": {"mode": "stable", "identity": "Alice"}},
+            "chunk_evidence": {"SPEAKER_00": evidence},
+        }
+        result = speaker_id.relabel_segments([
+            {"start_ms": 1_000, "end_ms": 2_000, "speaker": "SPEAKER_00"},
+            {"start_ms": 11_000, "end_ms": 12_000, "speaker": "SPEAKER_00"},
+            {"start_ms": 9_000, "end_ms": 11_000, "speaker": "SPEAKER_00"},
+            {"start_ms": 21_000, "end_ms": 22_000, "speaker": "SPEAKER_00"},
+        ], report)
+        self.assertEqual([s["speaker"] for s in result], ["Alice", "SPEAKER_00", "SPEAKER_00", "SPEAKER_00"])
+
+    def test_equal_cluster_and_profile_counts_do_not_force_distinct_people(self):
+        result = speaker_id.globally_assign(
+            ["SPEAKER_00", "SPEAKER_01"], ["Alice", "Bob"],
+            np.array([[0.90, 0.1], [0.85, 0.2]]), threshold=0.6, margin=0.05,
+        )
+        self.assertEqual([v["identity"] for v in result.values()], ["Alice", "Alice"])
+
+    def test_full_timeline_is_analyzed_by_default(self):
+        chunks = [{"start_ms": i * 6000, "end_ms": i * 6000 + 5000} for i in range(300)]
+        self.assertEqual(speaker_id.sample_timeline_chunks(chunks), chunks)
 
     def test_mixed_cluster_uses_local_evidence(self):
         assignment = {"identity": "Bob", "accepted": True}

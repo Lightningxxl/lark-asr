@@ -45,6 +45,34 @@ def init_knowledgebase_repo(root: Path) -> Path:
 
 
 class PipelineTest(unittest.TestCase):
+    def test_reprocessing_targets_existing_archive_and_preserves_same_source_rule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = Config(
+                paths=PathsConfig(root / "data", root / "work", root / "kb"),
+                codex=CodexConfig(enabled=True, reasoning_effort=""),
+            )
+            config.ensure_dirs()
+            relative = "clients/example/records/asr-recordings/meeting.md"
+            target = config.paths.knowledgebase_dir / relative
+            target.parent.mkdir(parents=True)
+            target.write_text("previous archive")
+            store = Store(config.db_path)
+            try:
+                store.init()
+                job = store.enqueue_seed(seed_from_manual(media_path=str(root / "audio.opus")))
+                store.update(job.id, metadata={"reprocess_archive": relative})
+                pipeline = Pipeline(config, store)
+                with patch("lark_asr.pipeline.subprocess.run",
+                           return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+                    pipeline.run_codex_or_complete(store.get(job.id), root / "transcript.md")
+                prompt = run.call_args.args[0][-1]
+                self.assertIn(relative, prompt)
+                self.assertIn("同源归档规则", prompt)
+                self.assertEqual(target.read_text(), "previous archive")
+            finally:
+                store.close()
+
     def test_asr_reads_synced_knowledgebase_and_stops_on_dirty_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

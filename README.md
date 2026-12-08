@@ -147,9 +147,15 @@ The repo includes `scripts/asr_fallback.sh`, which uses bundled helper scripts:
 
 - `transcribe_funasr.py` for FunASR/SenseVoice + VAD + punctuation + CAM++ speaker labels.
 - `identify_speakers.py` to conservatively replace anonymous CAM++ clusters with enrolled speaker names.
-- `transcribe_faster_whisper.py` for Whisper large-v3 text when `faster-whisper` is available.
-- `label_whisper_with_speakers.py` to preserve Whisper segments and assign FunASR speaker labels.
-- `restore_punctuation_funasr.py` to restore punctuation on the final speaker-labeled Whisper transcript.
+- `transcribe_faster_whisper.py` for the required Whisper large-v3 text.
+- `label_whisper_with_speakers.py` to align word-level turns with FunASR speaker labels.
+- `restore_punctuation_funasr.py` to restore Chinese punctuation while preserving English text.
+
+With Whisper enabled (the default), any required ASR, labeling, or enabled
+punctuation-stage failure fails the job. Intermediate FunASR output is retained
+for diagnosis. An explicit `LARK_ASR_USE_WHISPER=0` selects FunASR-only processing.
+Build images with `docker compose build --build-arg VCS_REF=$(git rev-parse HEAD)`;
+the image revision is recorded in its OCI label and `/app/REVISION`.
 
 Useful environment knobs for the ASR command:
 
@@ -183,6 +189,12 @@ tokenizer; metadata records the prompt and any omitted names. Confirmed aliases
 are then replaced with their standard spellings before speaker labeling and
 punctuation restoration. Candidate terms remain available only to the Codex
 archive step; incorrect aliases are used only for output normalization.
+The glossary can grow independently of the decoder's token budget.
+Whisper timestamps are checked against the FunASR speech timeline. A gap
+containing at least 10 seconds of reference speech triggers one same-model retry
+without decoding hints. A remaining gap or empty transcript fails the task.
+Metadata records both the attempted hints and the hints used for the accepted
+decode, along with speech coverage and any retry reason.
 
 The wrapper passes the FunASR text as `--terminology-context` to the Whisper
 script. Without context or matching terms, decoding receives no hints and output
@@ -197,11 +209,13 @@ Speaker-labeled Whisper segments are merged only within the configured gap,
 duration, and character limits. These caps preserve readable sentence groups
 when diarization assigns a long stretch of audio to one speaker.
 
-When `LARK_ASR_SPEAKER_PROFILE` is configured, the pipeline runs closed-set
-speaker identification after CAM++ diarization. Stable clusters receive an
-enrolled name. A cluster containing evidence for multiple enrolled people is
-labelled from its local timeline evidence. Low-confidence regions keep their
-original `SPEAKER_XX` label. Store profiles under the mounted data directory,
+When `LARK_ASR_SPEAKER_PROFILE` is configured, the pipeline compares all eligible
+4–12 second chunks with the enrolled profiles. A name requires accepted,
+overlapping evidence covering at least 80% of that segment. Unknown or conflicting
+evidence keeps the original `SPEAKER_XX` label; cluster summaries are diagnostic.
+Word timestamps preserve speaker changes within Whisper segments when their
+text matches the timestamped words. Ambiguous alignment stays `UNKNOWN`.
+Store profiles under the mounted data directory,
 for example `/data/speaker-profiles/team.json`; voice embeddings are private
 runtime data and are not committed to Git.
 
@@ -220,6 +234,8 @@ and repository context for classification, formatting, terminology, and evidence
 while its write set is limited to one ASR archive, the ASR terminology table,
 and the relevant process, decision, and current-status records. Deliverables and
 other knowledgebase files remain read-only during ASR jobs.
+Reprocessing updates the existing same-source archive and its affected linked
+records, preserving unrelated manual edits and avoiding duplicate meeting entries.
 
 The knowledgebase path should be a real git repo. For write runs, `lark-asr`
 treats Git publication as part of the pipeline: it syncs the knowledgebase

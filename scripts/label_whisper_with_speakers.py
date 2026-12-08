@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from collections import defaultdict
 import json
 import re
 from pathlib import Path
@@ -15,40 +16,36 @@ def stamp(seconds: float, sep: str = ".") -> str:
 
 def norm_text(text: str) -> str:
     text = re.sub(r"\s+", " ", text).strip()
-    text = re.sub(r"([\u4e00-\u9fff])\s+([\u4e00-\u9fff])", r"\1\2", text)
+    text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
+    text = re.sub(r"\s+([,.;:!?，。！？；：])", r"\1", text)
     return text
 
 
-def best_speaker(start_ms: int, end_ms: int, speaker_segments: list[dict], max_nearest_ms: int) -> str:
-    best_name = "UNKNOWN"
-    best_overlap = 0
-    midpoint = (start_ms + end_ms) // 2
-    midpoint_name = None
-    nearest_name = None
-    nearest_distance = None
-
+def best_speaker(start_ms: int, end_ms: int, speaker_segments: list[dict]) -> str:
+    if end_ms <= start_ms:
+        return "UNKNOWN"
+    intervals: dict[str, list[tuple[int, int]]] = defaultdict(list)
     for seg in speaker_segments:
-        seg_start = int(seg["start_ms"])
-        seg_end = int(seg["end_ms"])
-        seg_name = seg.get("speaker") or "UNKNOWN"
-        if seg_start <= midpoint <= seg_end:
-            midpoint_name = seg_name
-        overlap = max(0, min(end_ms, seg_end) - max(start_ms, seg_start))
-        if overlap > best_overlap:
-            best_overlap = overlap
-            best_name = seg_name
-        distance = min(abs(start_ms - seg_end), abs(end_ms - seg_start))
-        if nearest_distance is None or distance < nearest_distance:
-            nearest_distance = distance
-            nearest_name = seg_name
-
-    if midpoint_name:
-        return midpoint_name
-    if best_overlap > 0:
-        return best_name
-    if nearest_distance is not None and nearest_distance <= max_nearest_ms:
-        return nearest_name or "UNKNOWN"
-    return "UNKNOWN"
+        left = max(start_ms, int(seg["start_ms"]))
+        right = min(end_ms, int(seg["end_ms"]))
+        if right > left:
+            intervals[seg.get("speaker") or "UNKNOWN"].append((left, right))
+    scores = {}
+    for name, ranges in intervals.items():
+        covered, previous_end = 0, start_ms
+        for left, right in sorted(ranges):
+            covered += max(0, right - max(left, previous_end))
+            previous_end = max(previous_end, right)
+        scores[name] = covered
+    ranked = sorted(scores, key=scores.get, reverse=True)
+    if not ranked:
+        return "UNKNOWN"
+    duration = end_ms - start_ms
+    if scores[ranked[0]] < 0.6 * duration:
+        return "UNKNOWN"
+    if len(ranked) > 1 and scores[ranked[1]] >= 0.35 * duration:
+        return "UNKNOWN"
+    return ranked[0]
 
 
 def merge_segments(
@@ -82,7 +79,6 @@ def label_segments(
     whisper: dict,
     diarization: dict,
     max_gap_ms: int,
-    max_nearest_ms: int,
     max_segment_ms: int,
     max_segment_chars: int,
 ) -> list[dict]:
@@ -95,15 +91,33 @@ def label_segments(
             continue
         start_ms = int(round(float(segment["start"]) * 1000))
         end_ms = int(round(float(segment["end"]) * 1000))
-        labeled.append(
-            {
-                "id": len(labeled),
+        words = segment.get("words") or []
+        # Only split where word timestamps reproduce the exact transcript.
+        # A terminology correction can span multiple words; preserve that text.
+        can_split = (
+            bool(words)
+            and norm_text("".join(w["word"] for w in words)) == text
+            and all(segment["start"] <= w["start"] < w["end"] <= segment["end"] for w in words)
+            and all(left["end"] <= right["start"] for left, right in zip(words, words[1:]))
+        )
+        if can_split:
+            turns: list[dict] = []
+            for word in words:
+                left, right = round(word["start"] * 1000), round(word["end"] * 1000)
+                name = best_speaker(left, right, speaker_segments)
+                if turns and turns[-1]["speaker"] == name:
+                    turns[-1]["end_ms"] = right
+                    turns[-1]["text"] += word["word"]
+                else:
+                    turns.append({"start_ms": left, "end_ms": right, "speaker": name, "text": word["word"]})
+            labeled.extend({**turn, "text": norm_text(turn["text"])} for turn in turns if turn["text"].strip())
+        else:
+            labeled.append({
                 "start_ms": start_ms,
                 "end_ms": end_ms,
-                "speaker": best_speaker(start_ms, end_ms, speaker_segments, max_nearest_ms),
+                "speaker": best_speaker(start_ms, end_ms, speaker_segments),
                 "text": text,
-            }
-        )
+            })
     return merge_segments(labeled, max_gap_ms, max_segment_ms, max_segment_chars)
 
 
@@ -138,7 +152,6 @@ def main() -> None:
     parser.add_argument("--speaker-json", required=True)
     parser.add_argument("--out-prefix", required=True)
     parser.add_argument("--max-gap-ms", type=int, default=1200)
-    parser.add_argument("--max-nearest-ms", type=int, default=2500)
     parser.add_argument("--max-segment-ms", type=int, default=30_000)
     parser.add_argument("--max-segment-chars", type=int, default=180)
     args = parser.parse_args()
@@ -154,7 +167,6 @@ def main() -> None:
         whisper,
         diarization,
         args.max_gap_ms,
-        args.max_nearest_ms,
         args.max_segment_ms,
         args.max_segment_chars,
     )
@@ -166,8 +178,8 @@ def main() -> None:
         "speaker_metadata": diarization.get("metadata", {}),
         "asr_elapsed_seconds": whisper.get("metadata", {}).get("elapsed_seconds"),
         "speaker_assignment": (
-            "Whisper segment text preserved, merged by speaker turns, and assigned to "
-            "FunASR/CAM++ diarization by midpoint/overlap."
+            "Whisper text preserved; word-aligned turns use overlapping diarization "
+            "evidence. Ambiguous or uncovered intervals remain UNKNOWN."
         ),
     }
     payload = {"metadata": metadata, "segments": segments}

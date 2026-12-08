@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -uo pipefail
+set -euo pipefail
 
 usage() {
   echo "usage: asr_fallback.sh --input AUDIO --output-dir DIR [--minute-token TOKEN] [--terminology-file FILE]" >&2
@@ -89,7 +89,8 @@ if "$PYTHON" "$SCRIPT_DIR/transcribe_funasr.py" "$INPUT" \
   --device "$FUNASR_DEVICE"; then
   funasr_ok=1
 else
-  echo "warning: FunASR failed; continuing if Whisper can produce text" >&2
+  echo "error: FunASR speaker analysis failed" >&2
+  exit 1
 fi
 
 funasr_json="$FUNASR_DIR/$STEM.funasr.json"
@@ -132,6 +133,7 @@ if [[ "$USE_WHISPER" == "1" || "$USE_WHISPER" == "true" ]]; then
     --model "$WHISPER_MODEL"
     --device "$DEVICE"
     --compute-type "$COMPUTE_TYPE"
+    --speech-reference-json "$funasr_json"
   )
   if [[ -n "$WHISPER_MODEL_DIR" ]]; then
     whisper_args+=(--model-dir "$WHISPER_MODEL_DIR")
@@ -145,7 +147,8 @@ if [[ "$USE_WHISPER" == "1" || "$USE_WHISPER" == "true" ]]; then
   if "$PYTHON" "${whisper_args[@]}"; then
     whisper_ok=1
   else
-    echo "warning: Whisper failed; falling back to FunASR transcript if available" >&2
+    echo "error: required Whisper transcription failed; job must be retried" >&2
+    exit 1
   fi
 fi
 
@@ -169,27 +172,20 @@ if [[ "$whisper_ok" == "1" && "$funasr_ok" == "1" && -f "$whisper_json" && -f "$
       echo "$FINAL_PREFIX.md"
       exit 0
     fi
-    echo "warning: punctuation restoration failed; using speaker-labeled Whisper transcript" >&2
+    echo "error: punctuation restoration failed; job must be retried" >&2
+    exit 1
   fi
   cp "$speaker_prefix.md" "$FINAL_PREFIX.md"
-  cp "$speaker_prefix.txt" "$FINAL_PREFIX.txt" 2>/dev/null || true
-  cp "$speaker_prefix.json" "$FINAL_PREFIX.json" 2>/dev/null || true
+  cp "$speaker_prefix.txt" "$FINAL_PREFIX.txt"
+  cp "$speaker_prefix.json" "$FINAL_PREFIX.json"
   echo "$FINAL_PREFIX.md"
   exit 0
 fi
 
-if [[ "$funasr_ok" == "1" && -f "${speaker_json%.json}.md" ]]; then
+if [[ "$USE_WHISPER" == "0" || "$USE_WHISPER" == "false" ]]; then
   cp "${speaker_json%.json}.md" "$FINAL_PREFIX.md"
-  cp "${speaker_json%.json}.txt" "$FINAL_PREFIX.txt" 2>/dev/null || true
-  cp "$speaker_json" "$FINAL_PREFIX.json" 2>/dev/null || true
-  echo "$FINAL_PREFIX.md"
-  exit 0
-fi
-
-if [[ "$whisper_ok" == "1" && -f "$WHISPER_DIR/$STEM.large-v3.md" ]]; then
-  cp "$WHISPER_DIR/$STEM.large-v3.md" "$FINAL_PREFIX.md"
-  cp "$WHISPER_DIR/$STEM.large-v3.txt" "$FINAL_PREFIX.txt" 2>/dev/null || true
-  cp "$WHISPER_DIR/$STEM.large-v3.json" "$FINAL_PREFIX.json" 2>/dev/null || true
+  cp "${speaker_json%.json}.txt" "$FINAL_PREFIX.txt"
+  cp "$speaker_json" "$FINAL_PREFIX.json"
   echo "$FINAL_PREFIX.md"
   exit 0
 fi

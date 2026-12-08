@@ -1,5 +1,7 @@
 ARG ASR_BASE_IMAGE=node:22-bookworm-slim
 FROM ${ASR_BASE_IMAGE}
+ARG VCS_REF=unknown
+LABEL org.opencontainers.image.revision=${VCS_REF}
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -54,8 +56,22 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
 COPY scripts ./scripts
+RUN printf '%s\n' "${VCS_REF}" > /app/REVISION
 
 ENV PYTHONPATH=/app/src
+
+RUN printf '%s\n' \
+      'Host github.com' \
+      '  HostName ssh.github.com' \
+      '  Port 443' \
+      '  User git' \
+      '  IdentityFile ~/.ssh/id_ed25519' \
+      '  IdentitiesOnly yes' \
+      '  ServerAliveInterval 30' \
+      '  ServerAliveCountMax 3' \
+      '  ConnectTimeout 15' \
+      > /etc/ssh/ssh_config.d/github.conf \
+    && chmod 644 /etc/ssh/ssh_config.d/github.conf
 
 USER 1000:1000
 

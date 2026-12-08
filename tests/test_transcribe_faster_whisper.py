@@ -19,6 +19,57 @@ def load_script():
 
 
 class TranscribeFasterWhisperTest(unittest.TestCase):
+    def test_coverage_detects_missing_opening_but_ignores_silence(self):
+        module = load_script()
+        reference = [{"start_ms": 0, "end_ms": 30000, "text": "speech"}]
+        late = [SimpleNamespace(start=20, end=30, text="ending")]
+        self.assertTrue(module.speech_coverage(late, reference)["large_gaps"])
+        reference[0]["start_ms"] = 20000
+        self.assertEqual(module.speech_coverage(late, reference)["large_gaps"], [])
+        reference.append(dict(reference[0]))
+        self.assertEqual(module.speech_coverage(late, reference)["reference_speech_seconds"], 10)
+
+    def test_incomplete_hinted_decode_retries_same_model_and_records_accepted_settings(self):
+        module = load_script()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "terms.md").write_text("## 已确认热词\n| Alpha | Alias |\n")
+            (root / "context.txt").write_text("Alias")
+            (root / "reference.json").write_text(json.dumps({
+                "segments": [{"start_ms": 0, "end_ms": 30000, "text": "speech"}],
+            }))
+            def segment(start):
+                return SimpleNamespace(id=0, start=start, end=30, text="Alias", words=[],
+                                       avg_logprob=-0.1, compression_ratio=1, no_speech_prob=0)
+            model = MagicMock()
+            model.hf_tokenizer.encode.return_value = SimpleNamespace(ids=[1])
+            model.transcribe.side_effect = [
+                (iter([segment(20)]), SimpleNamespace(duration=30)),
+                (iter([segment(0)]), SimpleNamespace(duration=30)),
+            ]
+            whisper = SimpleNamespace(WhisperModel=MagicMock(return_value=model))
+            argv = ["transcribe", str(root / "audio.wav"), "--out-dir", str(root),
+                    "--terminology-file", str(root / "terms.md"),
+                    "--terminology-context", str(root / "context.txt"),
+                    "--speech-reference-json", str(root / "reference.json")]
+            with patch.dict(sys.modules, {"faster_whisper": whisper}), patch.object(sys, "argv", argv):
+                module.main()
+            self.assertEqual([c.kwargs["hotwords"] for c in model.transcribe.call_args_list], ["Alpha", None])
+            metadata = json.loads((root / "audio.large-v3.json").read_text())["metadata"]
+            self.assertIsNone(metadata["decode_hotwords"])
+            self.assertEqual(metadata["decode_hotwords_attempted"], "Alpha")
+            self.assertTrue(metadata["decode_hotwords_retry_reason"])
+            self.assertEqual(metadata["speech_coverage"]["large_gaps"], [])
+
+    def test_large_glossary_is_loaded_while_decoder_budget_is_separate(self):
+        module = load_script()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "terms.md"
+            path.write_text("## 已确认热词\n" + "".join(
+                f"| Product{i} | ProductAlias{i} |\n" for i in range(1000)
+            ), encoding="utf-8")
+            self.assertEqual(len(module.load_confirmed_terminology(path)), 1000)
+
     def test_decode_hotwords_budget_preserves_complete_standard_names(self):
         module = load_script()
         tokenizer = MagicMock()

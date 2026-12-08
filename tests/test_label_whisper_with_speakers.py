@@ -34,7 +34,6 @@ class LabelWhisperWithSpeakersTest(unittest.TestCase):
             whisper,
             diarization,
             max_gap_ms=1200,
-            max_nearest_ms=2500,
             max_segment_ms=30_000,
             max_segment_chars=180,
         )
@@ -63,7 +62,6 @@ class LabelWhisperWithSpeakersTest(unittest.TestCase):
             whisper,
             diarization,
             max_gap_ms=1200,
-            max_nearest_ms=2500,
             max_segment_ms=30_000,
             max_segment_chars=180,
         )
@@ -89,7 +87,6 @@ class LabelWhisperWithSpeakersTest(unittest.TestCase):
             whisper,
             diarization,
             max_gap_ms=1200,
-            max_nearest_ms=2500,
             max_segment_ms=30_000,
             max_segment_chars=180,
         )
@@ -114,12 +111,41 @@ class LabelWhisperWithSpeakersTest(unittest.TestCase):
             whisper,
             diarization,
             max_gap_ms=1200,
-            max_nearest_ms=2500,
             max_segment_ms=30_000,
             max_segment_chars=6,
         )
 
         self.assertEqual([seg["text"] for seg in segments], ["第一段文字", "第二段文字"])
+
+    def test_word_timestamps_preserve_two_speakers_inside_one_whisper_segment(self):
+        module = load_script()
+        whisper = {"segments": [{
+            "start": 0, "end": 4, "text": "Hello there. Yes, agreed.",
+            "words": [
+                {"start": 0, "end": 1, "word": "Hello"},
+                {"start": 1, "end": 2, "word": " there."},
+                {"start": 2, "end": 3, "word": " Yes,"},
+                {"start": 3, "end": 4, "word": " agreed."},
+            ],
+        }]}
+        diarization = {"segments": [
+            {"start_ms": 0, "end_ms": 2000, "speaker": "Alice"},
+            {"start_ms": 2000, "end_ms": 4000, "speaker": "Bob"},
+        ]}
+        result = module.label_segments(whisper, diarization, 1200, 30_000, 180)
+        self.assertEqual([(s["speaker"], s["text"]) for s in result],
+                         [("Alice", "Hello there."), ("Bob", "Yes, agreed.")])
+        self.assertEqual(module.best_speaker(5000, 5500, diarization["segments"]), "UNKNOWN")
+
+    def test_corrected_text_is_not_replaced_with_uncorrected_words(self):
+        module = load_script()
+        whisper = {"segments": [{
+            "start": 0, "end": 2, "text": "Alpha is ready",
+            "words": [{"start": 0, "end": 2, "word": "Alias is ready"}],
+        }]}
+        result = module.label_segments(whisper, {"segments": []}, 1200, 30_000, 180)
+        self.assertEqual(result[0]["text"], "Alpha is ready")
+        self.assertEqual(result[0]["speaker"], "UNKNOWN")
 
 
 if __name__ == "__main__":

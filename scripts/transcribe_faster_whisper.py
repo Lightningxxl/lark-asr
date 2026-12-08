@@ -7,9 +7,44 @@ from pathlib import Path
 
 
 CONFIRMED_HOTWORDS_HEADING = "## 已确认热词"
-MAX_TERMS = 500
-MAX_TERMINOLOGY_CHARS = 10_000
 MAX_HOTWORD_TOKENS = 200
+MAX_UNCOVERED_SPEECH_SECONDS = 10.0
+
+
+def speech_coverage(segments, reference: list[dict]) -> dict:
+    def union(ranges):
+        merged = []
+        for start, end in sorted(ranges):
+            if end <= start:
+                continue
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        return merged
+
+    speech = union(
+        (s["start_ms"] / 1000, s["end_ms"] / 1000)
+        for s in reference if str(s.get("text", "")).strip()
+    )
+    if not speech:
+        return {"checked": False, "large_gaps": []}
+    covered = union((max(0, s.start - 0.5), s.end + 0.5) for s in segments if s.text.strip())
+    gaps, cursor = [], 0.0
+    for start, end in [*covered, [speech[-1][1], speech[-1][1]]]:
+        if start > cursor:
+            voiced = sum(max(0, min(start, right) - max(cursor, left)) for left, right in speech)
+            if voiced:
+                gaps.append({"start": cursor, "end": start, "speech_seconds": round(voiced, 3)})
+        cursor = max(cursor, end)
+    total = sum(right - left for left, right in speech)
+    missing = sum(gap["speech_seconds"] for gap in gaps)
+    return {
+        "checked": True,
+        "reference_speech_seconds": round(total, 3),
+        "covered_fraction": round(max(0, 1 - missing / total), 6),
+        "large_gaps": [gap for gap in gaps if gap["speech_seconds"] >= MAX_UNCOVERED_SPEECH_SECONDS],
+    }
 
 
 def load_confirmed_terminology(path: Path) -> list[dict]:
@@ -53,16 +88,6 @@ def load_confirmed_terminology(path: Path) -> list[dict]:
         raise ValueError(f"missing {CONFIRMED_HOTWORDS_HEADING!r} in {path}")
     if not terms:
         raise ValueError(f"no confirmed terminology found in {path}")
-    if len(terms) > MAX_TERMS:
-        raise ValueError(f"confirmed terminology exceeds limit {MAX_TERMS}: {len(terms)}")
-    terminology_chars = sum(
-        len(term["standard"]) + sum(len(alias) for alias in term["aliases"])
-        for term in terms
-    )
-    if terminology_chars > MAX_TERMINOLOGY_CHARS:
-        raise ValueError(
-            f"confirmed terminology exceeds character limit {MAX_TERMINOLOGY_CHARS}"
-        )
     variant_owners: dict[str, str] = {}
     for term in terms:
         standard = term["standard"]
@@ -179,6 +204,7 @@ def main() -> None:
     parser.add_argument("--beam-size", type=int, default=5)
     parser.add_argument("--terminology-file", default=None)
     parser.add_argument("--terminology-context", default=None)
+    parser.add_argument("--speech-reference-json", default=None)
     args = parser.parse_args()
 
     audio = Path(args.audio).expanduser().resolve()
@@ -191,6 +217,10 @@ def main() -> None:
     terminology = load_confirmed_terminology(terminology_path) if terminology_path else []
     context_path = Path(args.terminology_context).expanduser().resolve() if args.terminology_context else None
     terminology_context = context_path.read_text(encoding="utf-8") if context_path else ""
+    speech_reference = (
+        json.loads(Path(args.speech_reference_json).read_text(encoding="utf-8"))["segments"]
+        if args.speech_reference_json else []
+    )
 
     started = time.time()
     from faster_whisper import WhisperModel
@@ -202,20 +232,34 @@ def main() -> None:
         download_root=args.model_dir,
     )
     decode_hotwords, omitted_hotwords = build_decode_hotwords(terminology, model.hf_tokenizer, terminology_context)
-    segments_iter, info = model.transcribe(
-        str(audio),
-        language=args.language,
-        beam_size=args.beam_size,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 500},
-        word_timestamps=True,
-        condition_on_previous_text=False,
-        hotwords=decode_hotwords,
-    )
+    attempted_hotwords = decode_hotwords
+    retry_reason = None
+    for attempt in range(2):
+        segments_iter, info = model.transcribe(
+            str(audio),
+            language=args.language,
+            beam_size=args.beam_size,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
+            word_timestamps=True,
+            condition_on_previous_text=False,
+            hotwords=decode_hotwords,
+        )
+        decoded = list(segments_iter)
+        coverage = speech_coverage(decoded, speech_reference)
+        usable = any(s.text.strip() and s.end > s.start for s in decoded)
+        if usable and not coverage["large_gaps"]:
+            break
+        if attempt == 0 and decode_hotwords:
+            retry_reason = {"empty": not usable, "coverage": coverage}
+            print("Whisper speech coverage failed with hotwords; retrying the same model without hints", flush=True)
+            decode_hotwords = None
+            continue
+        raise RuntimeError(f"Whisper produced incomplete speech coverage: {coverage}")
 
     segments = []
     terminology_corrections: dict[str, int] = {}
-    for segment in segments_iter:
+    for segment in decoded:
         normalized_text, corrections = normalize_terminology(segment.text, terminology)
         for standard, count in corrections.items():
             terminology_corrections[standard] = terminology_corrections.get(standard, 0) + count
@@ -255,9 +299,13 @@ def main() -> None:
         "terminology_source": str(terminology_path) if terminology_path else None,
         "terminology_count": len(terminology),
         "decode_hotwords": decode_hotwords,
+        "decode_hotwords_attempted": attempted_hotwords,
+        "decode_hotwords_retry_reason": retry_reason,
         "decode_hotwords_context": str(context_path) if context_path else None,
         "decode_hotwords_omitted": omitted_hotwords,
         "terminology_corrections": terminology_corrections,
+        "speech_reference": args.speech_reference_json,
+        "speech_coverage": coverage,
         "elapsed_seconds": round(time.time() - started, 3),
     }
     payload = {"metadata": metadata, "segments": segments}
