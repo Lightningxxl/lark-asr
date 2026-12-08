@@ -1,7 +1,5 @@
 ARG APP_BASE_IMAGE=node:22-bookworm-slim
 FROM ${APP_BASE_IMAGE}
-ARG VCS_REF=unknown
-LABEL org.opencontainers.image.revision=${VCS_REF}
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -43,6 +41,8 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
 COPY scripts ./scripts
+ARG VCS_REF=unknown
+LABEL org.opencontainers.image.revision=${VCS_REF}
 RUN printf '%s\n' "${VCS_REF}" > /app/REVISION
 
 ENV PYTHONPATH=/app/src

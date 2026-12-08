@@ -24,7 +24,7 @@ The containers should own the application runtime. Host paths are only for:
 - `compose.yaml`: Docker-first poller and worker services.
 - `Dockerfile`: lightweight app image with Python, `lark-cli`, and Codex CLI.
 - `docker/Dockerfile.asr`: GPU worker image with app runtime plus ASR dependencies. It defaults to the same Debian/Node base as the app image and uses CUDA-enabled Python wheels to avoid pulling a large NVIDIA CUDA base image on slow Docker Hub paths.
-- `docker/Dockerfile.codex-overlay`: thin maintenance image layered on an existing worker image. Use it for application or Codex CLI upgrades so ASR and CUDA Python dependencies are not rebuilt. It also clears inherited Compose service labels from runtime snapshots.
+- `docker/Dockerfile.codex-overlay`: application maintenance image layered on an existing worker runtime. It reuses installed ASR/CUDA dependencies, checks their pinned versions offline, and replaces the application source. An explicit `CODEX_CLI_VERSION` also upgrades Codex. It clears inherited Compose service labels from runtime snapshots.
 - `config/docker.example.toml`: container paths and commands.
 - `.env.example`: host path bindings and image pins.
 - `scripts/bootstrap_docker_project.sh`: creates local config/data/work folders.
@@ -73,7 +73,30 @@ Reference: https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/lat
 - External image/package downloads are slow or unreliable. Keep build mirrors configurable in `.env`; avoid NVIDIA CUDA base images unless the network path is fixed.
 - The Docker worker still needs one successful GPU smoke test after the image finishes building.
 
-## Codex-Only Upgrade
+## Application Upgrade with Existing Dependencies
+
+Use the current worker runtime for code-only releases. The build checks
+`requirements-asr.txt` against installed packages and reports any mismatch.
+Choose a runtime with the required dependency versions before building.
+
+```bash
+docker build --network=none \
+  --file docker/Dockerfile.codex-overlay \
+  --build-arg ASR_RUNTIME_IMAGE=lark-asr/asr:local \
+  --build-arg VCS_REF="$(git rev-parse HEAD)" \
+  --tag lark-asr/asr:release \
+  .
+```
+
+Set `LARK_ASR_ASR_IMAGE=lark-asr/asr:release` in `.env`, run the
+long-recording runtime test from the README, and recreate the worker with
+`docker compose up -d --no-build worker`.
+
+The base Dockerfiles build fresh runtimes when dependencies change. Their
+source revision labels are applied after installation so code-only revisions
+preserve the dependency layer cache.
+
+## Codex CLI Upgrade
 
 When the ASR worker image is already healthy and only Codex needs an upgrade,
 build a thin overlay instead of rebuilding the CUDA and ASR dependencies:
@@ -83,6 +106,7 @@ docker build \
   --file docker/Dockerfile.codex-overlay \
   --build-arg ASR_RUNTIME_IMAGE=lark-asr/asr:local \
   --build-arg CODEX_CLI_VERSION=0.146.1 \
+  --build-arg VCS_REF="$(git rev-parse HEAD)" \
   --tag lark-asr/asr:codex-0.146.1 \
   .
 ```

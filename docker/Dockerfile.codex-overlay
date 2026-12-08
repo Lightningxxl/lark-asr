@@ -15,19 +15,42 @@ LABEL com.docker.compose.config-hash="" \
       com.docker.compose.service="" \
       com.docker.compose.version=""
 
-ARG CODEX_CLI_VERSION=0.146.1
+ARG CODEX_CLI_VERSION
 ARG NPM_REGISTRY=https://registry.npmjs.org
 
 USER root
 
-RUN npm config set registry "${NPM_REGISTRY}" \
-    && npm install -g @openai/codex@${CODEX_CLI_VERSION} \
-    && codex --version
+RUN if [ -n "${CODEX_CLI_VERSION}" ]; then \
+      npm config set registry "${NPM_REGISTRY}" \
+      && npm install -g @openai/codex@${CODEX_CLI_VERSION} \
+      && codex --version; \
+    fi
 
 WORKDIR /app
 
+COPY requirements-asr.txt ./
+RUN --network=none python - <<'PY'
+from importlib.metadata import version
+from pathlib import Path
+
+for line in Path("requirements-asr.txt").read_text().splitlines():
+    line = line.split("#", 1)[0].strip()
+    if not line or line.startswith("--"):
+        continue
+    name, expected = line.split("==")
+    actual = version(name)
+    if actual != expected:
+        raise RuntimeError(f"{name}: runtime has {actual}, requires {expected}")
+print("Existing ASR dependencies match requirements; no packages installed.")
+PY
+
+RUN rm -rf /app/src /app/scripts
 COPY pyproject.toml README.md ./
 COPY src ./src
 COPY scripts ./scripts
+
+ARG VCS_REF=unknown
+LABEL org.opencontainers.image.revision=${VCS_REF}
+RUN printf '%s\n' "${VCS_REF}" > /app/REVISION
 
 USER 1000:1000
