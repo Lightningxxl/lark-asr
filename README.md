@@ -221,6 +221,15 @@ runtime data and are not committed to Git.
 
 Docker should reuse the model files via `MODELS_DIR`; do not mount a host virtualenv.
 
+The ASR requirements pin UMAP to the version verified with FunASR's tensor
+embeddings. Before deploying an ASR image, exercise the long-recording clustering
+branch (2,048 or more embeddings) as well as a real recording:
+
+```bash
+docker compose run --rm -T --no-deps -e NUMBA_NUM_THREADS=4 \
+  --entrypoint python worker - < tests/test_asr_runtime.py
+```
+
 See `docs/docker-runbook.md` for the Docker deployment sequence.
 
 ## Codex Step
