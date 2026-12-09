@@ -165,6 +165,8 @@ Useful environment knobs for the ASR command:
 - `LARK_ASR_USE_WHISPER`
 - `LARK_ASR_TERMINOLOGY_FILE`
 - `LARK_ASR_RESTORE_PUNCTUATION`
+- `LARK_ASR_GAP_FALLBACK` (default `1`; bounded FunASR fill for low-volume gaps)
+- `LARK_ASR_GAP_FALLBACK_MAX_FRACTION` (default `0.15`)
 - `LARK_ASR_DEVICE`
 - `LARK_ASR_FUNASR_MODEL`
 - `LARK_ASR_FUNASR_DEVICE`
@@ -190,11 +192,18 @@ are then replaced with their standard spellings before speaker labeling and
 punctuation restoration. Candidate terms remain available only to the Codex
 archive step; incorrect aliases are used only for output normalization.
 The glossary can grow independently of the decoder's token budget.
-Whisper timestamps are checked against the FunASR speech timeline. A gap
-containing at least 10 seconds of reference speech triggers one same-model retry
-without decoding hints. A remaining gap or empty transcript fails the task.
-Metadata records both the attempted hints and the hints used for the accepted
-decode, along with speech coverage and any retry reason.
+Whisper timestamps are checked against the FunASR speech timeline. The wrapper
+tries hinted decoding and one same-model retry without hints, then keeps the
+attempt with the higher speech coverage. Gaps are repaired in bounded windows,
+but a repair is accepted only when its text has no repetition or known
+hallucination patterns, overlaps the local FunASR text, and covers enough of the
+gap. Remaining low-volume gaps can be filled from FunASR text when
+`LARK_ASR_GAP_FALLBACK=1`; the total fill is capped by
+`LARK_ASR_GAP_FALLBACK_MAX_FRACTION` (default 15%). The transcript marks
+`funasr_gap_fill` segments and records the filled windows in metadata. A gap or
+empty transcript still fails the task when the cap is exceeded or fallback is
+disabled. Metadata records the attempted hints, the accepted decode, speech
+coverage, gap repair, and gap fallback.
 
 The wrapper passes the FunASR text as `--terminology-context` to the Whisper
 script. Without context or matching terms, decoding receives no hints and output

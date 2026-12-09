@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 import argparse
+from collections import Counter
 import json
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 
 CONFIRMED_HOTWORDS_HEADING = "## 已确认热词"
 MAX_HOTWORD_TOKENS = 200
 MAX_UNCOVERED_SPEECH_SECONDS = 10.0
 GAP_REPAIR_PADDING_SECONDS = 0.25
+GAP_REPAIR_MIN_COVERAGE = 0.40
+GAP_FALLBACK_MIN_OVERLAP = 0.20
+GAP_FALLBACK_MAX_FRACTION = 0.15
 
 
 def speech_coverage(segments, reference: list[dict]) -> dict:
@@ -64,27 +69,141 @@ def transcribe_window(model, audio: Path, args, window: tuple[float, float]):
     return list(segments_iter)
 
 
-def repair_gaps(model, audio: Path, args, decoded, coverage: dict) -> list[dict]:
+def compact_text(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+def suspicious_text(text: str) -> bool:
+    value = compact_text(text)
+    if len(value) < 2:
+        return True
+    for phrase in (
+        "谢谢大家", "感謝大家", "感谢您的观看", "感謝您的觀看",
+        "請訂閱", "请订阅", "字幕由", "Amara", "我相信你能做到", "您的名字",
+    ):
+        if phrase in value:
+            return True
+    if len(value) >= 8:
+        bigrams = Counter(value[index:index + 2] for index in range(len(value) - 1))
+        if max(bigrams.values()) >= max(4, len(value) // 6):
+            return True
+    return False
+
+
+def char_bigrams(text: str) -> set[str]:
+    value = "".join(
+        char for char in compact_text(text)
+        if re.match(r"[\u4e00-\u9fffA-Za-z0-9]", char)
+    )
+    return {value[index:index + 2] for index in range(len(value) - 1)}
+
+
+def text_overlap(left: str, right: str) -> float:
+    left_bigrams, right_bigrams = char_bigrams(left), char_bigrams(right)
+    if not left_bigrams or not right_bigrams:
+        return 0.0
+    return len(left_bigrams & right_bigrams) / len(left_bigrams | right_bigrams)
+
+
+def reference_text(reference: list[dict], start: float, end: float) -> str:
+    return "".join(
+        str(item.get("text", "")) for item in reference
+        if item["start_ms"] / 1000 < end and item["end_ms"] / 1000 > start
+    )
+
+
+def repair_gaps(
+    model,
+    audio: Path,
+    args,
+    decoded,
+    coverage: dict,
+    reference: list[dict],
+) -> list[dict]:
     repaired = []
     for gap in coverage["large_gaps"]:
         window = (
             max(0.0, gap["start"] - GAP_REPAIR_PADDING_SECONDS),
             gap["end"] + GAP_REPAIR_PADDING_SECONDS,
         )
-        added = [
+        inside = [
             segment for segment in transcribe_window(model, audio, args, window)
             if segment.text.strip()
             and segment.end > segment.start
             and window[0] <= (segment.start + segment.end) / 2 <= window[1]
         ]
-        if added:
-            decoded.extend(added)
-            repaired.append({
-                "window_seconds": [round(value, 3) for value in window],
-                "added_segments": len(added),
-            })
+        good = [segment for segment in inside if not suspicious_text(segment.text)]
+        if not good:
+            continue
+        whisper_text = "".join(segment.text for segment in good)
+        overlap = text_overlap(
+            whisper_text, reference_text(reference, gap["start"], gap["end"])
+        )
+        covered = sum(
+            max(0.0, min(gap["end"], segment.end) - max(gap["start"], segment.start))
+            for segment in good
+        )
+        if (
+            overlap < GAP_FALLBACK_MIN_OVERLAP
+            or covered < GAP_REPAIR_MIN_COVERAGE * gap["speech_seconds"]
+        ):
+            continue
+        decoded.extend(good)
+        repaired.append({
+            "window_seconds": [round(value, 3) for value in window],
+            "added_segments": len(good),
+            "overlap": round(overlap, 3),
+            "covered_seconds": round(covered, 3),
+        })
     decoded.sort(key=lambda segment: (segment.start, segment.end))
     return repaired
+
+
+def fill_gaps_from_reference(
+    decoded,
+    reference: list[dict],
+    coverage: dict,
+    max_fraction: float,
+) -> tuple[list[dict], float]:
+    fallback = []
+    added_seconds = 0.0
+    total = float(coverage.get("reference_speech_seconds") or 0)
+    for gap in coverage["large_gaps"]:
+        start, end = float(gap["start"]), float(gap["end"])
+        pieces = []
+        for item in reference:
+            left = max(start, item["start_ms"] / 1000)
+            right = min(end, item["end_ms"] / 1000)
+            text = str(item.get("text", "")).strip()
+            if right - left < 0.15 or not text:
+                continue
+            pieces.append((left, right, text))
+        for left, right, text in pieces:
+            decoded.append(SimpleNamespace(
+                id=0,
+                start=left,
+                end=right,
+                text=text,
+                avg_logprob=0.0,
+                compression_ratio=1.0,
+                no_speech_prob=0.0,
+                words=[],
+                source="funasr_gap_fill",
+            ))
+            added_seconds += right - left
+        if pieces:
+            fallback.append({
+                "window_seconds": [round(start, 3), round(end, 3)],
+                "added_segments": len(pieces),
+                "source": "funasr",
+            })
+    if total and added_seconds / total > max_fraction:
+        raise RuntimeError(
+            f"FunASR gap fallback {added_seconds:.1f}s exceeds "
+            f"{max_fraction:.0%} of speech"
+        )
+    decoded.sort(key=lambda segment: (segment.start, segment.end))
+    return fallback, round(added_seconds, 3)
 
 
 def load_confirmed_terminology(path: Path) -> list[dict]:
@@ -245,6 +364,12 @@ def main() -> None:
     parser.add_argument("--terminology-file", default=None)
     parser.add_argument("--terminology-context", default=None)
     parser.add_argument("--speech-reference-json", default=None)
+    parser.add_argument("--allow-gap-fallback", action="store_true")
+    parser.add_argument(
+        "--gap-fallback-max-fraction",
+        type=float,
+        default=GAP_FALLBACK_MAX_FRACTION,
+    )
     args = parser.parse_args()
 
     audio = Path(args.audio).expanduser().resolve()
@@ -273,9 +398,9 @@ def main() -> None:
     )
     decode_hotwords, omitted_hotwords = build_decode_hotwords(terminology, model.hf_tokenizer, terminology_context)
     attempted_hotwords = decode_hotwords
-    retry_reason = None
-    gap_repair = []
-    for attempt in range(2):
+    attempts = []
+    hints_to_try = [decode_hotwords, None] if decode_hotwords else [None]
+    for hints in hints_to_try:
         segments_iter, info = model.transcribe(
             str(audio),
             language=args.language,
@@ -284,24 +409,51 @@ def main() -> None:
             vad_parameters={"min_silence_duration_ms": 500},
             word_timestamps=True,
             condition_on_previous_text=False,
-            hotwords=decode_hotwords,
+            hotwords=hints,
         )
         decoded = list(segments_iter)
         coverage = speech_coverage(decoded, speech_reference)
-        usable = any(s.text.strip() and s.end > s.start for s in decoded)
+        usable = any(segment.text.strip() and segment.end > segment.start for segment in decoded)
+        attempts.append({
+            "hotwords": hints,
+            "decoded": decoded,
+            "info": info,
+            "coverage": coverage,
+        })
         if usable and not coverage["large_gaps"]:
             break
-        if attempt == 0 and decode_hotwords:
-            retry_reason = {"empty": not usable, "coverage": coverage}
-            print("Whisper speech coverage failed with hotwords; retrying the same model without hints", flush=True)
-            decode_hotwords = None
-            continue
-        if usable:
-            gap_repair = repair_gaps(model, audio, args, decoded, coverage)
-            coverage = speech_coverage(decoded, speech_reference)
-            if not coverage["large_gaps"]:
-                break
-        raise RuntimeError(f"Whisper produced incomplete speech coverage: {coverage}")
+
+    best = max(attempts, key=lambda item: item["coverage"].get("covered_fraction", 0.0))
+    decoded = best["decoded"]
+    info = best["info"]
+    coverage = best["coverage"]
+    decode_hotwords = best["hotwords"]
+    if not any(segment.text.strip() and segment.end > segment.start for segment in decoded):
+        raise RuntimeError("Whisper produced no usable segments")
+
+    gap_repair = repair_gaps(model, audio, args, decoded, coverage, speech_reference)
+    coverage = speech_coverage(decoded, speech_reference)
+    gap_fallback = []
+    gap_fallback_seconds = 0.0
+    if coverage["large_gaps"]:
+        if not args.allow_gap_fallback:
+            raise RuntimeError(f"Whisper produced incomplete speech coverage: {coverage}")
+        gap_fallback, gap_fallback_seconds = fill_gaps_from_reference(
+            decoded, speech_reference, coverage, args.gap_fallback_max_fraction
+        )
+        coverage = speech_coverage(decoded, speech_reference)
+        if coverage["large_gaps"]:
+            raise RuntimeError(f"Whisper produced incomplete speech coverage: {coverage}")
+
+    retry_reason = None
+    if len(attempts) > 1:
+        retry_reason = {
+            "attempts": [
+                {"hotwords": item["hotwords"], "coverage": item["coverage"]}
+                for item in attempts
+            ],
+            "selection": "highest covered_fraction",
+        }
 
     segments = []
     terminology_corrections: dict[str, int] = {}
@@ -317,6 +469,7 @@ def main() -> None:
             "avg_logprob": segment.avg_logprob,
             "compression_ratio": segment.compression_ratio,
             "no_speech_prob": segment.no_speech_prob,
+            "source": getattr(segment, "source", "whisper"),
             "words": [
                 {
                     "start": word.start,
@@ -353,6 +506,9 @@ def main() -> None:
         "speech_reference": args.speech_reference_json,
         "speech_coverage": coverage,
         "gap_repair": gap_repair,
+        "gap_fallback": gap_fallback,
+        "gap_fallback_seconds": gap_fallback_seconds,
+        "gap_fallback_max_fraction": args.gap_fallback_max_fraction,
         "elapsed_seconds": round(time.time() - started, 3),
     }
     payload = {"metadata": metadata, "segments": segments}

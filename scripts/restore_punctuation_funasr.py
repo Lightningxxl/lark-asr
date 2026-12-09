@@ -138,10 +138,21 @@ def write_md(path: Path, segments: list[dict], metadata: dict) -> None:
         f"- Source: `{metadata.get('source')}`",
         f"- Punctuation model: `{metadata.get('punctuation_model')}`",
         f"- Punctuation elapsed: `{metadata.get('punctuation_elapsed_seconds')}` seconds",
+    ]
+    asr_metadata = metadata.get("asr_metadata") or {}
+    gap_fallback = asr_metadata.get("gap_fallback") or []
+    if gap_fallback:
+        lines.extend([
+            "",
+            f"> 注：本稿主体为 Whisper。其中 {len(gap_fallback)} 段低音量发言由 FunASR 文本补全，"
+            f"共 {asr_metadata.get('gap_fallback_seconds', '未记录')} 秒；"
+            "补全区间与来源见 JSON metadata.gap_fallback。",
+        ])
+    lines.extend([
         "",
         "| Time | Speaker | Text |",
         "|---|---|---|",
-    ]
+    ])
     for seg in segments:
         text = seg["text"].replace("|", "\\|")
         lines.append(f"| {stamp(seg['start_ms'])} - {stamp(seg['end_ms'])} | {seg['speaker']} | {text} |")

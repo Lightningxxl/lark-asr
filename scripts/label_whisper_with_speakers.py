@@ -67,6 +67,8 @@ def merge_segments(
         ):
             previous["end_ms"] = max(previous["end_ms"], seg["end_ms"])
             previous["text"] = combined_text
+            if previous.get("source") != seg.get("source"):
+                previous["source"] = "mixed"
         else:
             merged.append(dict(seg))
 
@@ -109,7 +111,13 @@ def label_segments(
                     turns[-1]["end_ms"] = right
                     turns[-1]["text"] += word["word"]
                 else:
-                    turns.append({"start_ms": left, "end_ms": right, "speaker": name, "text": word["word"]})
+                    turns.append({
+                        "start_ms": left,
+                        "end_ms": right,
+                        "speaker": name,
+                        "text": word["word"],
+                        "source": segment.get("source", "whisper"),
+                    })
             labeled.extend({**turn, "text": norm_text(turn["text"])} for turn in turns if turn["text"].strip())
         else:
             labeled.append({
@@ -117,6 +125,7 @@ def label_segments(
                 "end_ms": end_ms,
                 "speaker": best_speaker(start_ms, end_ms, speaker_segments),
                 "text": text,
+                "source": segment.get("source", "whisper"),
             })
     return merge_segments(labeled, max_gap_ms, max_segment_ms, max_segment_chars)
 

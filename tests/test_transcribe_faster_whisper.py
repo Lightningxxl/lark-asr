@@ -68,7 +68,7 @@ class TranscribeFasterWhisperTest(unittest.TestCase):
             (root / "terms.md").write_text("## 已确认热词\n| Alpha | Alias |\n")
             (root / "context.txt").write_text("Alias")
             (root / "reference.json").write_text(json.dumps({
-                "segments": [{"start_ms": 0, "end_ms": 30000, "text": "speech"}],
+                "segments": [{"start_ms": 0, "end_ms": 30000, "text": "补转内容"}],
             }))
             def segment(start, end, text):
                 return SimpleNamespace(id=0, start=start, end=end, text=text, words=[],
@@ -94,6 +94,75 @@ class TranscribeFasterWhisperTest(unittest.TestCase):
             self.assertEqual(result["metadata"]["speech_coverage"]["large_gaps"], [])
             self.assertEqual(len(result["metadata"]["gap_repair"]), 1)
             self.assertEqual([item["id"] for item in result["segments"]], [0, 1])
+
+    def test_gap_fallback_fills_low_volume_gaps_with_funasr(self):
+        module = load_script()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "terms.md").write_text("## 已确认热词\n| Alpha | Alias |\n")
+            (root / "context.txt").write_text("Alias")
+            (root / "reference.json").write_text(json.dumps({
+                "segments": [{"start_ms": 0, "end_ms": 30000, "text": "补转内容"}],
+            }))
+            def segment(start, end, text):
+                return SimpleNamespace(id=0, start=start, end=end, text=text, words=[],
+                                       avg_logprob=-0.1, compression_ratio=1, no_speech_prob=0)
+            model = MagicMock()
+            model.hf_tokenizer.encode.return_value = SimpleNamespace(ids=[1])
+            model.transcribe.side_effect = [
+                (iter([segment(0, 12, "Alias")]), SimpleNamespace(duration=30)),
+                (iter([segment(0, 12, "Alias")]), SimpleNamespace(duration=30)),
+                (iter([segment(12, 30, "然后然后然后然后")]), SimpleNamespace(duration=30)),
+            ]
+            whisper = SimpleNamespace(WhisperModel=MagicMock(return_value=model))
+            argv = ["transcribe", str(root / "audio.wav"), "--out-dir", str(root),
+                    "--terminology-file", str(root / "terms.md"),
+                    "--terminology-context", str(root / "context.txt"),
+                    "--speech-reference-json", str(root / "reference.json"),
+                    "--allow-gap-fallback", "--gap-fallback-max-fraction", "0.7"]
+            with patch.dict(sys.modules, {"faster_whisper": whisper}), patch.object(sys, "argv", argv):
+                module.main()
+            result = json.loads((root / "audio.large-v3.json").read_text())
+            self.assertEqual(result["metadata"]["speech_coverage"]["large_gaps"], [])
+            self.assertEqual(len(result["metadata"]["gap_fallback"]), 1)
+            self.assertEqual(result["metadata"]["gap_fallback"][0]["source"], "funasr")
+            self.assertEqual(result["segments"][-1]["text"], "补转内容")
+            self.assertEqual(result["segments"][-1]["source"], "funasr_gap_fill")
+
+    def test_gap_fallback_over_limit_fails(self):
+        module = load_script()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "terms.md").write_text("## 已确认热词\n| Alpha | Alias |\n")
+            (root / "context.txt").write_text("Alias")
+            (root / "reference.json").write_text(json.dumps({
+                "segments": [{"start_ms": 0, "end_ms": 30000, "text": "补转内容"}],
+            }))
+            def segment(start, end, text):
+                return SimpleNamespace(id=0, start=start, end=end, text=text, words=[],
+                                       avg_logprob=-0.1, compression_ratio=1, no_speech_prob=0)
+            model = MagicMock()
+            model.hf_tokenizer.encode.return_value = SimpleNamespace(ids=[1])
+            model.transcribe.side_effect = [
+                (iter([segment(0, 12, "Alias")]), SimpleNamespace(duration=30)),
+                (iter([segment(0, 12, "Alias")]), SimpleNamespace(duration=30)),
+                (iter([segment(12, 30, "然后然后然后然后")]), SimpleNamespace(duration=30)),
+            ]
+            whisper = SimpleNamespace(WhisperModel=MagicMock(return_value=model))
+            argv = ["transcribe", str(root / "audio.wav"), "--out-dir", str(root),
+                    "--terminology-file", str(root / "terms.md"),
+                    "--terminology-context", str(root / "context.txt"),
+                    "--speech-reference-json", str(root / "reference.json"),
+                    "--allow-gap-fallback", "--gap-fallback-max-fraction", "0.1"]
+            with patch.dict(sys.modules, {"faster_whisper": whisper}), patch.object(sys, "argv", argv):
+                with self.assertRaisesRegex(RuntimeError, "exceeds"):
+                    module.main()
+
+    def test_suspicious_text_rejects_repetition_and_known_hallucinations(self):
+        module = load_script()
+        self.assertTrue(module.suspicious_text("然后然后然后然后"))
+        self.assertTrue(module.suspicious_text("谢谢大家"))
+        self.assertFalse(module.suspicious_text("补转内容"))
 
     def test_large_glossary_is_loaded_while_decoder_budget_is_separate(self):
         module = load_script()

@@ -61,6 +61,8 @@ WHISPER_MODEL="${LARK_ASR_WHISPER_MODEL:-large-v3}"
 WHISPER_MODEL_DIR="${LARK_ASR_WHISPER_MODEL_DIR:-}"
 COMPUTE_TYPE="${LARK_ASR_COMPUTE_TYPE:-float16}"
 USE_WHISPER="${LARK_ASR_USE_WHISPER:-1}"
+GAP_FALLBACK="${LARK_ASR_GAP_FALLBACK:-1}"
+GAP_FALLBACK_MAX_FRACTION="${LARK_ASR_GAP_FALLBACK_MAX_FRACTION:-0.15}"
 RESTORE_PUNCTUATION="${LARK_ASR_RESTORE_PUNCTUATION:-1}"
 SPEAKER_MAX_GAP_MS="${LARK_ASR_SPEAKER_MAX_GAP_MS:-1200}"
 SPEAKER_MAX_SEGMENT_MS="${LARK_ASR_SPEAKER_MAX_SEGMENT_MS:-30000}"
@@ -137,6 +139,9 @@ if [[ "$USE_WHISPER" == "1" || "$USE_WHISPER" == "true" ]]; then
   )
   if [[ -n "$WHISPER_MODEL_DIR" ]]; then
     whisper_args+=(--model-dir "$WHISPER_MODEL_DIR")
+  fi
+  if [[ "$GAP_FALLBACK" == "1" || "$GAP_FALLBACK" == "true" ]]; then
+    whisper_args+=(--allow-gap-fallback --gap-fallback-max-fraction "$GAP_FALLBACK_MAX_FRACTION")
   fi
   if [[ -n "$TERMINOLOGY_FILE" ]]; then
     whisper_args+=(--terminology-file "$TERMINOLOGY_FILE")
